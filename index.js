@@ -113,6 +113,7 @@ function loadData() {
         activeEvents: parsed.activeEvents || {},
         eventJoiners: parsed.eventJoiners || {},
         susList: parsed.susList || [],
+        susVotes: parsed.susVotes || {},
       };
     }
   } catch (e) {
@@ -150,6 +151,60 @@ function viaBotChannel(guildId, channelId) {
 async function viaBotMember(guildId, memberId) {
   const g = viaBot(guildId);
   return g ? g.members.fetch(memberId).catch(() => null) : null;
+}
+
+function isGuardExempt(member) {
+  return (
+    member?.user?.bot ||
+    member?.roles?.cache?.has(TIER_STAFF_ROLE_ID) ||
+    member?.roles?.cache?.has(SUS_EXEMPT_ROLE_ID)
+  );
+}
+
+function isOnSusList(member) {
+  db.susList = db.susList || [];
+  if (!db.susList.length || !member) return false;
+  const uid = member.id;
+  const uname = member.user.username.toLowerCase();
+  const dname = member.displayName.toLowerCase();
+  return db.susList.some((entry) => {
+    const e = String(entry).toLowerCase();
+    return (
+      e === uid ||
+      e === uname ||
+      e === dname ||
+      e === `name:${uname}` ||
+      e === `name:${dname}`
+    );
+  });
+}
+
+async function moveGuardMember(member, guild) {
+  if (!member?.voice?.channelId) return;
+  try {
+    await member.voice.setChannel(
+      VOICE_REDIRECT_CHANNEL_ID,
+      'Not on sus list',
+    );
+    console.log(`[VoiceGuard] Moved ${member.user.tag} to redirect channel.`);
+    await member
+      .send('⛔ You cannot use this voice chat — you have been moved to the designated channel.')
+      .catch(() => {});
+  } catch (e) {
+    console.error('[VoiceGuard] Move failed:', e.message);
+  }
+}
+
+async function sweepGuardChannel() {
+  const guild = clients.find((c) => c.isReady())?.guilds.cache.first();
+  if (!guild) return;
+  const ch = guild.channels.cache.get(VOICE_GUARD_CHANNEL_ID);
+  if (!ch) return;
+  for (const [, m] of ch.members) {
+    if (isGuardExempt(m) || isOnSusList(m)) continue;
+    await moveGuardMember(m, guild);
+    await sleep(400);
+  }
 }
 
 function getSimilarity(s1, s2) {
@@ -670,6 +725,51 @@ async function finishTierVote(channelId, approved, reason) {
   setTimeout(() => ch.delete().catch(() => {}), 10000);
 }
 
+// Susban oylamasını bitirir; onaylandıysa hedefi banlar
+async function finishSusVote(channelId, approved, reason) {
+  const v = (db.susVotes || {})[channelId];
+  const guild = clients.find((c) => c.isReady())?.guilds.cache.first();
+  const g = guild && (viaBot(guild.id) || guild);
+  const ch = g?.channels.cache.get(channelId);
+  if (!ch) return;
+
+  const target = v?.targetId ? `<@${v.targetId}>` : v?.targetName || 'unknown';
+  const resultEmbed = new EmbedBuilder()
+    .setColor(approved ? '#00FFA3' : '#FF0055')
+    .setTitle(approved ? '🔨 Susban Approved' : '❌ Susban Rejected')
+    .setDescription(
+      approved
+        ? `${target} was **banned**.${reason ? `\n${reason}` : ''}`
+        : `${target}'s susban request was **rejected**.${reason ? `\n${reason}` : ''}`,
+    )
+    .setTimestamp();
+
+  if (v?.voteMsgId) {
+    const msg = await ch.messages.fetch(v.voteMsgId).catch(() => null);
+    if (msg)
+      await msg.edit({ embeds: [resultEmbed], components: [] }).catch(() => {});
+  }
+
+  if (approved && v?.targetId && guild) {
+    const targetMember = await viaBotMember(guild.id, v.targetId).catch(() => null);
+    if (targetMember) {
+      await targetMember
+        .ban({ reason: `Susban vote approved by staff` })
+        .catch((e) => console.error('[Susban] Ban failed:', e.message));
+    } else {
+      const fetched = await g.members.fetch(v.targetId).catch(() => null);
+      if (fetched)
+        await fetched
+          .ban({ reason: 'Susban vote approved by staff' })
+          .catch((e) => console.error('[Susban] Ban failed:', e.message));
+    }
+  }
+
+  delete db.susVotes[channelId];
+  saveData();
+  setTimeout(() => ch.delete().catch(() => {}), 10000);
+}
+
 async function getOrCreateTierRole(guild, tier) {
   const name = tier.toUpperCase();
   const g = viaBot(guild.id) || guild;
@@ -1006,6 +1106,214 @@ BOT_TOKENS.forEach((token, index) => {
       return;
     }
 
+    // ── SUS TARGET RESOLVER (.susban / .notsus) ──
+    const resolveSusTarget = async (raw) => {
+      const mention = raw.match(/<@!?(\d{17,20})>/);
+      if (mention) {
+        const m = await message.guild.members.fetch(mention[1]).catch(() => null);
+        return m ? { id: m.id, member: m, username: m.user.username } : { id: mention[1] };
+      }
+      if (/^\d{17,20}$/.test(raw)) {
+        const m = await message.guild.members.fetch(raw).catch(() => null);
+        return m ? { id: m.id, member: m, username: m.user.username } : { id: raw };
+      }
+      const name = raw.replace(/^@/, '').toLowerCase();
+      let m = message.guild.members.cache.find(
+        (mm) =>
+          mm.user.username.toLowerCase() === name ||
+          mm.displayName.toLowerCase() === name,
+      );
+      if (!m) {
+        try {
+          const results = await message.guild.members.search({ query: raw });
+          m = results.first() || null;
+        } catch (e) {}
+      }
+      return m
+        ? { id: m.id, member: m, username: m.user.username }
+        : { name: name };
+    };
+
+    const isOnSusList = (target) => {
+      db.susList = db.susList || [];
+      const uname = (target.username || target.name || '').toLowerCase();
+      return db.susList.some((e) => {
+        const s = String(e).toLowerCase();
+        return (
+          (target.id && s === target.id) ||
+          (uname && (s === uname || s === `name:${uname}`))
+        );
+      });
+    };
+
+    const removeFromSusList = (target) => {
+      db.susList = db.susList || [];
+      const uname = (target.username || target.name || '').toLowerCase();
+      const before = db.susList.length;
+      db.susList = db.susList.filter((e) => {
+        const s = String(e).toLowerCase();
+        return !(
+          (target.id && s === target.id) ||
+          (uname && (s === uname || s === `name:${uname}`))
+        );
+      });
+      return before - db.susList.length;
+    };
+
+    // ── SUSBAN: .susban <name|@user|id> ─────────
+    if (
+      message.channel.id === TIER_CMD_CHANNEL_ID &&
+      message.content.trim().toLowerCase().startsWith('.susban')
+    ) {
+      const isExempt = message.member?.roles.cache.has(SUS_EXEMPT_ROLE_ID);
+      const isStaff = message.member?.roles.cache.has(TIER_STAFF_ROLE_ID);
+      if (!isExempt && !isStaff) {
+        await message
+          .reply({ content: '❌ You do not have permission to use this command.' })
+          .catch(() => {});
+        return;
+      }
+
+      const raw = message.content.trim().slice(7).trim();
+      if (!raw) {
+        await message
+          .reply({ content: '❌ Usage: `.susban <username|@user|user id>`' })
+          .catch(() => {});
+        return;
+      }
+
+      const target = await resolveSusTarget(raw);
+      if (!target.id && !target.name) {
+        await message.reply('❌ Could not resolve target.').catch(() => {});
+        return;
+      }
+      if (!isOnSusList(target)) {
+        await message
+          .reply({ content: '❌ That user is not on the sus list.' })
+          .catch(() => {});
+        await message.delete().catch(() => {});
+        return;
+      }
+
+      if (isExempt) {
+        if (target.member) {
+          await target.member
+            .ban({ reason: `Susban by ${message.author.tag}` })
+            .then(() =>
+              message
+                .reply({ content: `🔨 <@${target.id}> has been banned.` })
+                .catch(() => {}),
+            )
+            .catch((e) =>
+              message
+                .reply({ content: `❌ Ban failed: ${e.message}` })
+                .catch(() => {}),
+            );
+        } else {
+          await message
+            .reply({ content: '❌ User not found in server (cannot ban).' })
+            .catch(() => {});
+        }
+        await message.delete().catch(() => {});
+        return;
+      }
+
+      // Staff → oylama başlat
+      const guild = message.guild;
+      const g = viaBot(guild.id) || guild;
+      try {
+        const ch = await g.channels.create({
+          name: `susban-${(target.username || target.name || target.id)}`.slice(0, 90),
+          type: ChannelType.GuildText,
+          permissionOverwrites: [
+            {
+              id: g.roles.everyone.id,
+              deny: [PermissionFlagsBits.ViewChannel],
+            },
+            {
+              id: TIER_STAFF_ROLE_ID,
+              allow: [
+                PermissionFlagsBits.ViewChannel,
+                PermissionFlagsBits.SendMessages,
+                PermissionFlagsBits.ReadMessageHistory,
+              ],
+            },
+          ],
+        });
+        const targetMention = target.id ? `<@${target.id}>` : `\`${target.name}\``;
+        await ch.send(
+          `<@&${TIER_STAFF_ROLE_ID}> — a susban vote was opened by <@${message.author.id}>.`,
+        );
+        const voteEmbed = new EmbedBuilder()
+          .setColor('#FF0055')
+          .setTitle('🗳️ Susban Vote')
+          .setDescription(
+            `<@&${TIER_STAFF_ROLE_ID}> testers, make your decision!\nShould ${targetMention} be banned?`,
+          )
+          .setTimestamp();
+        const voteRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('sus_vote_yes').setLabel('Yes').setEmoji('✅').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId('sus_vote_no').setLabel('No').setEmoji('❌').setStyle(ButtonStyle.Danger),
+        );
+        const voteMsg = await ch.send({ embeds: [voteEmbed], components: [voteRow] });
+        db.susVotes = db.susVotes || {};
+        db.susVotes[ch.id] = {
+          targetId: target.id || null,
+          targetName: target.username || target.name || null,
+          presserId: message.author.id,
+          yes: [],
+          no: [],
+          voteMsgId: voteMsg.id,
+        };
+        saveData();
+        await message
+          .reply({ content: `🗳️ Susban vote started in <#${ch.id}>.` })
+          .catch(() => {});
+      } catch (e) {
+        console.error('[Susban] Vote channel error:', e.message);
+        await message.reply('❌ Could not open vote channel.').catch(() => {});
+      }
+      await message.delete().catch(() => {});
+      return;
+    }
+
+    // ── NOTSUS: .notsus <name|@user|id> ─────────
+    if (
+      message.channel.id === TIER_CMD_CHANNEL_ID &&
+      message.content.trim().toLowerCase().startsWith('.notsus')
+    ) {
+      if (!message.member?.roles.cache.has(TIER_STAFF_ROLE_ID)) {
+        await message
+          .reply({ content: '❌ You do not have permission to use this command.' })
+          .catch(() => {});
+        return;
+      }
+      const raw = message.content.trim().slice(7).trim();
+      if (!raw) {
+        await message
+          .reply({ content: '❌ Usage: `.notsus <username|@user|user id>`' })
+          .catch(() => {});
+        return;
+      }
+      const target = await resolveSusTarget(raw);
+      if (!target.id && !target.name) {
+        await message.reply('❌ Could not resolve target.').catch(() => {});
+        return;
+      }
+      const removed = removeFromSusList(target);
+      saveData();
+      await message
+        .reply({
+          content:
+            removed > 0
+              ? `✅ Removed \`${target.id || target.name}\` from sus list (${removed} entr${removed > 1 ? 'ies' : 'y'}).`
+              : `⚠️ \`${target.id || target.name}\` was not on the sus list.`,
+        })
+        .catch(() => {});
+      await message.delete().catch(() => {});
+      return;
+    }
+
     // ── TIER: TEST BAŞLAT ───────────────────────
     if (
       message.channel.id === TIER_CMD_CHANNEL_ID &&
@@ -1254,29 +1562,8 @@ BOT_TOKENS.forEach((token, index) => {
       return;
 
     const member = newState.member;
-    if (!member) return;
-    if (
-      member.roles.cache.has(TIER_STAFF_ROLE_ID) ||
-      member.roles.cache.has(SUS_EXEMPT_ROLE_ID)
-    )
-      return;
-
-    db.susList = db.susList || [];
-    const uid = member.id;
-    const uname = member.user.username.toLowerCase();
-    const dname = member.displayName.toLowerCase();
-    const allowed = db.susList.some((entry) => {
-      const e = String(entry).toLowerCase();
-      return e === uid || e === uname || e === dname || e === `name:${uname}` || e === `name:${dname}`;
-    });
-    if (allowed) return;
-
-    try {
-      await member.voice.setChannel(VOICE_REDIRECT_CHANNEL_ID, 'Not on sus list');
-      console.log(`[VoiceGuard] Moved ${member.user.tag} to redirect channel.`);
-    } catch (e) {
-      console.error('[VoiceGuard] Move failed:', e.message);
-    }
+    if (!member || isGuardExempt(member) || isOnSusList(member)) return;
+    await moveGuardMember(member, newState.guild);
   });
 
   // ── TIER / EVENT Interaction Handler ─────────
@@ -1478,6 +1765,49 @@ BOT_TOKENS.forEach((token, index) => {
       }
       return interaction.editReply('✅ Your vote has been recorded.');
     }
+
+    // ── Susban oylama butonları (sadece staff) ───
+    if (
+      ['sus_vote_yes', 'sus_vote_no'].includes(cid) &&
+      interaction.isButton()
+    ) {
+      const v = (db.susVotes || {})[interaction.channelId];
+      if (!v)
+        return reply(interaction, '#FF0055', '❌ Vote not found.');
+      if (!isTierStaff(interaction.member))
+        return reply(interaction, '#FF0055', '❌ You cannot participate in this vote.');
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
+      const uid = interaction.user.id;
+      if (v.yes.includes(uid) || v.no.includes(uid))
+        return interaction.editReply('⚠️ You already voted.');
+
+      if (cid === 'sus_vote_yes') v.yes.push(uid);
+      else v.no.push(uid);
+      saveData();
+
+      await interaction.guild.members.fetch().catch(() => {});
+      const staffCount = interaction.guild.members.cache.filter((m) =>
+        m.roles.cache.has(TIER_STAFF_ROLE_ID),
+      ).size;
+      const total = Math.max(staffCount, 1);
+      const needed = Math.floor(total / 2) + 1;
+      const voted = new Set([...v.yes, ...v.no]);
+
+      if (v.yes.length >= needed) {
+        await interaction.editReply('✅ Your vote has been recorded.');
+        return finishSusVote(interaction.channelId, true);
+      }
+      if (v.yes.length + (total - voted.size) < needed) {
+        await interaction.editReply('✅ Your vote has been recorded.');
+        return finishSusVote(
+          interaction.channelId,
+          false,
+          'Not enough yes votes were collected.',
+        );
+      }
+      return interaction.editReply('✅ Your vote has been recorded.');
+    }
   });
 
   client.login(token).catch((err) => {
@@ -1565,3 +1895,22 @@ setTimeout(() => {
   updateBots();
   setInterval(updateBots, INTERVAL_MS);
 }, 10000);
+
+// Voice guard sweeps: 4 quick checks 5s apart, then every 3 minutes
+let guardSweepCount = 0;
+async function scheduleGuardSweep() {
+  await sleep(5000);
+  await sweepGuardChannel().catch((e) =>
+    console.error('[VoiceGuard] Sweep error:', e.message),
+  );
+  guardSweepCount++;
+  if (guardSweepCount < 4) {
+    scheduleGuardSweep();
+  } else {
+    setInterval(
+      () => sweepGuardChannel().catch(() => {}),
+      3 * 60 * 1000,
+    );
+  }
+}
+setTimeout(scheduleGuardSweep, 15000);
