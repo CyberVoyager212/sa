@@ -27,6 +27,26 @@ function loadTokens() {
 }
 const BOT_TOKENS = loadTokens();
 
+// Tek örnek kilidi — ikinci bir süreç açılırsa kanal isimleri çakışmasın
+const LOCK_FILE = path.join(__dirname, 'hang.lock');
+try {
+  if (fs.existsSync(LOCK_FILE)) {
+    const oldPid = parseInt(fs.readFileSync(LOCK_FILE, 'utf8'), 10);
+    let alive = false;
+    if (oldPid && oldPid !== process.pid) {
+      try { process.kill(oldPid, 0); alive = true; } catch (e) {}
+    }
+    if (alive) {
+      console.error(`[Lock] Another instance is already running (PID ${oldPid}). Exiting.`);
+      process.exit(0);
+    }
+  }
+  fs.writeFileSync(LOCK_FILE, String(process.pid));
+  process.on('exit', () => { try { fs.unlinkSync(LOCK_FILE); } catch (e) {} });
+} catch (e) {
+  console.error('[Lock] Could not write lock file:', e.message);
+}
+
 const VOICE_CHANNEL_IDS = [
   '1536045238429163700',
   '1533942754424520714',
@@ -106,15 +126,6 @@ loadData();
 // ─────────────────────────────────────────────
 //               HELPERS
 // ─────────────────────────────────────────────
-function shuffleArray(arr) {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
 // Pick a random ready bot — used to spread API calls across all bots
 function getRandomClient() {
   const ready = clients.filter(c => c.isReady());
@@ -1368,13 +1379,14 @@ async function updateBots() {
     ).size;
     const inactive = total - active;
 
-    // Botlar sabit kanallara bir kez girer — her döngüde kanal değiştirmez
+    // Her kanala sabit isim: kanal1=TOTAL, kanal2=ONLINE, kanal3=OFFLINE
+    // (shuffle kaldırıldı — birden fazla süreç çakışırsa duplike isim oluşuyordu)
     const channelIds = VOICE_CHANNEL_IDS;
-    const names = shuffleArray([
+    const names = [
       `๑ Ƭ Ω Ƭ Λ L ${total}`,
       `๑ Ω N L I N Σ  ${active}`,
       `๑ Ω F F L I N Σ  ${inactive}`,
-    ]);
+    ];
 
     // Her bot kendi kanalına tek seferlik girer; zaten bağlıysa dokunma
     ready.forEach((c, i) => {
