@@ -57,6 +57,9 @@ const LEVEL_UP_CHANNEL_ID = '1536044926842699806';
 const RANK_CHECK_CHANNEL_ID = '1536044908891209798';
 const SHUTDOWN_OWNER_ID = '707269247532793858';
 const IMAGE_ONLY_CHANNEL_ID = '1536045116660256808';
+const APPLICATION_CHANNEL_ID = '1586109963703685160';
+const APPLICATION_DM_USER_ID = '707269247532793858';
+const APPLICATION_FIELDS = ['staff', 'bot tester', 'tier tester'];
 const INTERVAL_MS = 300 * 1000; // 5 dakika — sadece isim güncelleme
 const DATA_FILE = path.join(__dirname, 'data.json');
 
@@ -839,6 +842,40 @@ BOT_TOKENS.forEach((token, index) => {
 
       if (!hasImage) {
         await message.delete().catch(() => {});
+      }
+      return;
+    }
+
+    // ── APPLICATION CHANNEL (name / age / field) ──
+    if (message.channel.id === APPLICATION_CHANNEL_ID) {
+      const lines = message.content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const field = (lines[2] || '').toLowerCase();
+      const isValid =
+        lines.length === 3 &&
+        /^\d{1,3}$/.test(lines[1]) &&
+        APPLICATION_FIELDS.includes(field);
+
+      if (!isValid) {
+        await message.delete().catch(() => {});
+        return;
+      }
+
+      try {
+        const target = await client.users.fetch(APPLICATION_DM_USER_ID);
+        await target.send(
+          `**New application** — <@${message.author.id}> (${message.author.tag})\n\`\`\`\n${message.content}\n\`\`\``,
+        );
+        await message.delete().catch(() => {});
+      } catch (e) {
+        console.error('[Application] DM failed:', e.message);
+        const warn = await message
+          .reply('Could not deliver application — please try again.')
+          .catch(() => null);
+        if (warn)
+          setTimeout(() => warn.delete().catch(() => {}), 8000);
       }
       return;
     }
