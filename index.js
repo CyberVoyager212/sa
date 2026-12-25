@@ -1570,7 +1570,12 @@ BOT_TOKENS.forEach((token, index) => {
   client.on('interactionCreate', async (interaction) => {
     if (!interaction.guild) return;
     const cid = interaction.customId || '';
-    if (!cid.startsWith('tier_') && !cid.startsWith('event_')) return;
+    if (
+      !cid.startsWith('tier_') &&
+      !cid.startsWith('event_') &&
+      !cid.startsWith('sus_vote')
+    )
+      return;
 
     // ── Sıraya katıl (tier panel butonu) ─────────
     if (cid === 'tier_queue_join' && interaction.isButton()) {
