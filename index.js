@@ -66,6 +66,9 @@ const DATA_FILE = path.join(__dirname, 'data.json');
 // ── TIER TEST SİSTEMİ ──
 const TIER_STAFF_ROLE_ID = '1584178062826676225';
 const TIER_CMD_CHANNEL_ID = '1584178249334784060';
+const SUS_EXEMPT_ROLE_ID = '1536039908966277140';
+const VOICE_GUARD_CHANNEL_ID = '1584181093567828069';
+const VOICE_REDIRECT_CHANNEL_ID = '1536058056335560805';
 const TIER_PANEL_CHANNEL_ID = '1584178854753210388';
 const TIER_LOG_CHANNEL_ID = '1584183337273139383';
 const TIER_BASE_ROLE_ID = '1536042280266235905';
@@ -109,6 +112,7 @@ function loadData() {
         eventMenuMsgId: parsed.eventMenuMsgId || null,
         activeEvents: parsed.activeEvents || {},
         eventJoiners: parsed.eventJoiners || {},
+        susList: parsed.susList || [],
       };
     }
   } catch (e) {
@@ -941,6 +945,67 @@ BOT_TOKENS.forEach((token, index) => {
       return;
     }
 
+    // ── SUS LIST: .sus <name|@user|id> ──────────
+    if (
+      message.channel.id === TIER_CMD_CHANNEL_ID &&
+      message.content.trim().toLowerCase().startsWith('.sus')
+    ) {
+      if (!message.member?.roles.cache.has(TIER_STAFF_ROLE_ID)) {
+        await message
+          .reply({ content: '❌ You do not have permission to use this command.' })
+          .catch(() => {});
+        return;
+      }
+
+      const raw = message.content.trim().slice(4).trim();
+      if (!raw) {
+        await message
+          .reply({ content: '❌ Usage: `.sus <username|@user|user id>`' })
+          .catch(() => {});
+        return;
+      }
+
+      db.susList = db.susList || [];
+      const mention = raw.match(/<@!?(\d{17,20})>/);
+      let saved = null;
+      let resolvedName = null;
+
+      if (mention) {
+        saved = mention[1];
+      } else if (/^\d{17,20}$/.test(raw)) {
+        saved = raw;
+      } else {
+        const name = raw.replace(/^@/, '').toLowerCase();
+        let member = message.guild.members.cache.find(
+          (m) =>
+            m.user.username.toLowerCase() === name ||
+            m.displayName.toLowerCase() === name,
+        );
+        if (!member) {
+          try {
+            const results = await message.guild.members.search({ query: raw });
+            member = results.first();
+          } catch (e) {}
+        }
+        if (member) {
+          saved = member.id;
+          resolvedName = member.user.username;
+        } else {
+          saved = `name:${name}`;
+        }
+      }
+
+      if (!db.susList.includes(saved)) db.susList.push(saved);
+      saveData();
+      await message
+        .reply({
+          content: `✅ Saved: \`${saved}\`${resolvedName ? ` (${resolvedName})` : ''} — total: ${db.susList.length}`,
+        })
+        .catch(() => {});
+      await message.delete().catch(() => {});
+      return;
+    }
+
     // ── TIER: TEST BAŞLAT ───────────────────────
     if (
       message.channel.id === TIER_CMD_CHANNEL_ID &&
@@ -1179,6 +1244,39 @@ BOT_TOKENS.forEach((token, index) => {
       }
     }
     saveData();
+  });
+
+  // ── VOICE GUARD: move unregistered users out of tier voice ──
+  client.on('voiceStateUpdate', async (oldState, newState) => {
+    const primary = clients.find((c) => c.isReady());
+    if (primary && primary.user.id !== client.user.id) return;
+    if (oldState.channelId || newState.channelId !== VOICE_GUARD_CHANNEL_ID)
+      return;
+
+    const member = newState.member;
+    if (!member) return;
+    if (
+      member.roles.cache.has(TIER_STAFF_ROLE_ID) ||
+      member.roles.cache.has(SUS_EXEMPT_ROLE_ID)
+    )
+      return;
+
+    db.susList = db.susList || [];
+    const uid = member.id;
+    const uname = member.user.username.toLowerCase();
+    const dname = member.displayName.toLowerCase();
+    const allowed = db.susList.some((entry) => {
+      const e = String(entry).toLowerCase();
+      return e === uid || e === uname || e === dname || e === `name:${uname}` || e === `name:${dname}`;
+    });
+    if (allowed) return;
+
+    try {
+      await member.voice.setChannel(VOICE_REDIRECT_CHANNEL_ID, 'Not on sus list');
+      console.log(`[VoiceGuard] Moved ${member.user.tag} to redirect channel.`);
+    } catch (e) {
+      console.error('[VoiceGuard] Move failed:', e.message);
+    }
   });
 
   // ── TIER / EVENT Interaction Handler ─────────
