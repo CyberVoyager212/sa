@@ -205,6 +205,44 @@ async function sweepGuardChannel() {
     await moveGuardMember(m, guild);
     await sleep(400);
   }
+  return ch;
+}
+
+// Voice guard sweep scheduler: only runs while there is recent join
+// activity in the protected channel (5s x4 burst, then every 3 min)
+let guardSweepTimer = null;
+let guardBurstLeft = 0;
+let guardWatchUntil = 0;
+
+function noteGuardActivity() {
+  guardWatchUntil = Date.now() + 3 * 60 * 1000;
+  if (!guardSweepTimer) {
+    guardBurstLeft = 4;
+    guardSweepTimer = setInterval(guardTick, 5000);
+  } else if (guardBurstLeft === 0) {
+    guardBurstLeft = 4;
+    clearInterval(guardSweepTimer);
+    guardSweepTimer = setInterval(guardTick, 5000);
+  }
+}
+
+async function guardTick() {
+  const ch = await sweepGuardChannel().catch(() => null);
+  const active =
+    Date.now() < guardWatchUntil || (ch && ch.members.size > 0);
+  if (!active) {
+    clearInterval(guardSweepTimer);
+    guardSweepTimer = null;
+    guardBurstLeft = 0;
+    return;
+  }
+  if (guardBurstLeft > 0) {
+    guardBurstLeft--;
+    if (guardBurstLeft === 0 && guardSweepTimer) {
+      clearInterval(guardSweepTimer);
+      guardSweepTimer = setInterval(guardTick, 3 * 60 * 1000);
+    }
+  }
 }
 
 function getSimilarity(s1, s2) {
@@ -1558,7 +1596,17 @@ BOT_TOKENS.forEach((token, index) => {
   client.on('voiceStateUpdate', async (oldState, newState) => {
     const primary = clients.find((c) => c.isReady());
     if (primary && primary.user.id !== client.user.id) return;
-    if (oldState.channelId || newState.channelId !== VOICE_GUARD_CHANNEL_ID)
+    if (
+      oldState.channelId !== VOICE_GUARD_CHANNEL_ID &&
+      newState.channelId !== VOICE_GUARD_CHANNEL_ID
+    )
+      return;
+
+    noteGuardActivity();
+    if (
+      oldState.channelId ||
+      newState.channelId !== VOICE_GUARD_CHANNEL_ID
+    )
       return;
 
     const member = newState.member;
@@ -1900,22 +1948,3 @@ setTimeout(() => {
   updateBots();
   setInterval(updateBots, INTERVAL_MS);
 }, 10000);
-
-// Voice guard sweeps: 4 quick checks 5s apart, then every 3 minutes
-let guardSweepCount = 0;
-async function scheduleGuardSweep() {
-  await sleep(5000);
-  await sweepGuardChannel().catch((e) =>
-    console.error('[VoiceGuard] Sweep error:', e.message),
-  );
-  guardSweepCount++;
-  if (guardSweepCount < 4) {
-    scheduleGuardSweep();
-  } else {
-    setInterval(
-      () => sweepGuardChannel().catch(() => {}),
-      3 * 60 * 1000,
-    );
-  }
-}
-setTimeout(scheduleGuardSweep, 15000);
